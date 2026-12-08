@@ -23,6 +23,13 @@ import com.google.api.client.util.store.FileDataStoreFactory;
 import com.google.common.collect.ImmutableSet;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.FileSystems;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.EnumSet;
+import java.util.Set;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -52,5 +59,52 @@ public class FileDataStoreFactoryTest extends AbstractDataStoreFactoryTest {
         new FileDataStoreFactory(factory.getDataDirectory()).getDataStore("foo").keySet());
     store.clear();
     assertTrue(new FileDataStoreFactory(factory.getDataDirectory()).getDataStore("foo").isEmpty());
+  }
+
+  @Test
+  public void testNewDirectoryAndDataFileHaveOwnerOnlyPermissions() throws IOException {
+    if (!FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+      return;
+    }
+    Path parentDir = createTempDirectory("temp-parent");
+    parentDir.toFile().deleteOnExit();
+    File newDataDir = new File(parentDir.toFile(), "new-store-dir");
+    newDataDir.deleteOnExit();
+
+    FileDataStoreFactory factory = new FileDataStoreFactory(newDataDir);
+    factory.getDataStore("credentials");
+
+    Set<PosixFilePermission> dirPermissions = Files.getPosixFilePermissions(newDataDir.toPath());
+    assertEquals(
+        EnumSet.of(
+            PosixFilePermission.OWNER_READ,
+            PosixFilePermission.OWNER_WRITE,
+            PosixFilePermission.OWNER_EXECUTE),
+        dirPermissions);
+
+    File dataFile = new File(newDataDir, "credentials");
+    dataFile.deleteOnExit();
+    Set<PosixFilePermission> filePermissions = Files.getPosixFilePermissions(dataFile.toPath());
+    assertEquals(
+        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+        filePermissions);
+  }
+
+  @Test
+  public void testExistingDataFilePermissionsAreTightened() throws IOException {
+    if (!FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+      return;
+    }
+    FileDataStoreFactory factory = newDataStoreFactory();
+    factory.getDataStore("credentials");
+    Path dataFile = new File(factory.getDataDirectory(), "credentials").toPath();
+    Files.setPosixFilePermissions(dataFile, PosixFilePermissions.fromString("rw-rw-rw-"));
+
+    new FileDataStoreFactory(factory.getDataDirectory()).getDataStore("credentials");
+
+    Set<PosixFilePermission> filePermissions = Files.getPosixFilePermissions(dataFile);
+    assertEquals(
+        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+        filePermissions);
   }
 }

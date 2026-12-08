@@ -24,6 +24,7 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.Serializable;
+import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
@@ -33,8 +34,9 @@ import java.nio.file.attribute.AclEntryType;
 import java.nio.file.attribute.AclFileAttributeView;
 import java.nio.file.attribute.FileOwnerAttributeView;
 import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
 import java.nio.file.attribute.UserPrincipal;
-import java.util.HashSet;
+import java.util.EnumSet;
 import java.util.Locale;
 import java.util.Set;
 import java.util.logging.Logger;
@@ -67,6 +69,15 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
     }
   }
 
+  private static final Set<PosixFilePermission> OWNER_DIR_PERMISSIONS =
+      EnumSet.of(
+          PosixFilePermission.OWNER_READ,
+          PosixFilePermission.OWNER_WRITE,
+          PosixFilePermission.OWNER_EXECUTE);
+
+  private static final Set<PosixFilePermission> OWNER_FILE_PERMISSIONS =
+      EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
+
   /** Directory to store data. */
   private final File dataDirectory;
 
@@ -77,8 +88,11 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
     if (IOUtils.isSymbolicLink(dataDirectory)) {
       throw new IOException("unable to use a symbolic link: " + dataDirectory);
     }
-    // create parent directory (if necessary)
-    if (!dataDirectory.exists() && !dataDirectory.mkdirs()) {
+    // create parent directory atomically with owner-only permissions on POSIX (if necessary)
+    Path dirPath = Paths.get(dataDirectory.getAbsolutePath());
+    if (!IS_WINDOWS && dirPath.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+      Files.createDirectories(dirPath, PosixFilePermissions.asFileAttribute(OWNER_DIR_PERMISSIONS));
+    } else if (!dataDirectory.exists() && !dataDirectory.mkdirs()) {
       throw new IOException("unable to create directory: " + dataDirectory);
     }
     this.dataDirectory = dataDirectory;
@@ -119,15 +133,36 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
       if (IOUtils.isSymbolicLink(dataFile)) {
         throw new IOException("unable to use a symbolic link: " + dataFile);
       }
-      // create new file (if necessary)
-      if (dataFile.createNewFile()) {
+      // create new file atomically with owner-only permissions on POSIX (if necessary)
+      Path dataPath = Paths.get(dataFile.getAbsolutePath());
+      if (createDataFile(dataPath)) {
         keyValueMap = Maps.newHashMap();
         // save the credentials to create a new file
         save();
       } else {
+        // Re-check symbolic link in case one was swapped in before createFile failed.
+        if (IOUtils.isSymbolicLink(dataFile) || Files.isSymbolicLink(dataPath)) {
+          throw new IOException("unable to use a symbolic link: " + dataFile);
+        }
+        if (!IS_WINDOWS
+            && dataPath.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+          setFilePermissionsToOwnerOnly(dataPath);
+        }
         // load credentials from existing file
         keyValueMap = IOUtils.deserialize(new FileInputStream(dataFile));
       }
+    }
+
+    private static boolean createDataFile(Path dataPath) throws IOException {
+      if (!IS_WINDOWS && dataPath.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+        try {
+          Files.createFile(dataPath, PosixFilePermissions.asFileAttribute(OWNER_FILE_PERMISSIONS));
+          return true;
+        } catch (FileAlreadyExistsException e) {
+          return false;
+        }
+      }
+      return dataPath.toFile().createNewFile();
     }
 
     @Override
@@ -142,21 +177,25 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
   }
 
   /**
-   * Attempts to set the given file's permissions such that it can only be read, written, and
-   * executed by the file's owner.
+   * Attempts to set the given directory's permissions such that it can only be read, written, and
+   * executed by the directory's owner.
    *
-   * @param file the file's permissions to modify
+   * @param file the directory's permissions to modify
    * @throws IOException if the permissions can't be set
    */
   private static void setPermissionsToOwnerOnly(File file) throws IOException {
-    Set permissions = new HashSet<PosixFilePermission>();
-    permissions.add(PosixFilePermission.OWNER_READ);
-    permissions.add(PosixFilePermission.OWNER_WRITE);
-    permissions.add(PosixFilePermission.OWNER_EXECUTE);
     try {
-      Files.setPosixFilePermissions(Paths.get(file.getAbsolutePath()), permissions);
+      Files.setPosixFilePermissions(Paths.get(file.getAbsolutePath()), OWNER_DIR_PERMISSIONS);
     } catch (RuntimeException exception) {
       throw new IOException("Unable to set permissions for " + file, exception);
+    }
+  }
+
+  private static void setFilePermissionsToOwnerOnly(Path path) throws IOException {
+    try {
+      Files.setPosixFilePermissions(path, OWNER_FILE_PERMISSIONS);
+    } catch (RuntimeException exception) {
+      throw new IOException("Unable to set permissions for " + path, exception);
     }
   }
 
