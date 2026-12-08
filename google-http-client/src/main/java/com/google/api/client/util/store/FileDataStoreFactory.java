@@ -69,12 +69,14 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
     }
   }
 
+  /** Owner-only directory permissions ({@code rwx------}, mode {@code 0700}). */
   private static final Set<PosixFilePermission> OWNER_DIR_PERMISSIONS =
       EnumSet.of(
           PosixFilePermission.OWNER_READ,
           PosixFilePermission.OWNER_WRITE,
           PosixFilePermission.OWNER_EXECUTE);
 
+  /** Owner-only file permissions ({@code rw-------}, mode {@code 0600}). */
   private static final Set<PosixFilePermission> OWNER_FILE_PERMISSIONS =
       EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE);
 
@@ -88,8 +90,13 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
     if (IOUtils.isSymbolicLink(dataDirectory)) {
       throw new IOException("unable to use a symbolic link: " + dataDirectory);
     }
-    // create parent directory atomically with owner-only permissions on POSIX (if necessary)
+    // Use Paths.get(getAbsolutePath()) instead of File.toPath() because Android API 19 Animal
+    // Sniffer checks ignore java.nio.file.* references but fail on File.toPath().
     Path dirPath = Paths.get(dataDirectory.getAbsolutePath());
+    // On POSIX filesystems, create missing directories atomically with 0700 permissions so they
+    // never briefly exist with broader default umask permissions. Skip POSIX attributes on Windows
+    // (where NTFS ACLs are applied below instead of POSIX mode bits) and on non-POSIX filesystems
+    // (where passing PosixFilePermissions throws UnsupportedOperationException).
     if (!IS_WINDOWS && dirPath.getFileSystem().supportedFileAttributeViews().contains("posix")) {
       Files.createDirectories(dirPath, PosixFilePermissions.asFileAttribute(OWNER_DIR_PERMISSIONS));
     } else if (!dataDirectory.exists() && !dataDirectory.mkdirs()) {
@@ -97,6 +104,9 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
     }
     this.dataDirectory = dataDirectory;
 
+    // Always tighten permissions on dataDirectory after creation: Files.createDirectories does not
+    // modify permissions on pre-existing directories, and Windows requires setting an explicit
+    // owner-only NTFS ACL.
     if (IS_WINDOWS) {
       setPermissionsToOwnerOnlyWindows(dataDirectory);
     } else {
@@ -133,17 +143,23 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
       if (IOUtils.isSymbolicLink(dataFile)) {
         throw new IOException("unable to use a symbolic link: " + dataFile);
       }
-      // create new file atomically with owner-only permissions on POSIX (if necessary)
+      // Use Paths.get(getAbsolutePath()) instead of File.toPath() for Android API 19 Animal
+      // Sniffer compatibility.
       Path dataPath = Paths.get(dataFile.getAbsolutePath());
       if (createDataFile(dataPath)) {
         keyValueMap = Maps.newHashMap();
         // save the credentials to create a new file
         save();
       } else {
-        // Re-check symbolic link in case one was swapped in before createFile failed.
+        // File already existed. Re-check symbolic links (including broken symlinks via
+        // Files.isSymbolicLink) in case a symlink appeared before createDataFile ran.
         if (IOUtils.isSymbolicLink(dataFile) || Files.isSymbolicLink(dataPath)) {
           throw new IOException("unable to use a symbolic link: " + dataFile);
         }
+        // On POSIX filesystems, restrict pre-existing data files (for example, created by earlier
+        // versions with default umask permissions) to 0600 before reading them. Windows skips this
+        // because POSIX mode bits do not apply and files inside dataDirectory inherit its
+        // owner-only NTFS ACL.
         if (!IS_WINDOWS
             && dataPath.getFileSystem().supportedFileAttributeViews().contains("posix")) {
           setFilePermissionsToOwnerOnly(dataPath);
@@ -153,12 +169,24 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
       }
     }
 
+    /**
+     * Creates the data file if it does not already exist.
+     *
+     * <p>On POSIX filesystems, passes {@link #OWNER_FILE_PERMISSIONS} to {@link Files#createFile}
+     * so new files are created atomically with mode {@code 0600} instead of inheriting the default
+     * umask. On Windows and other non-POSIX filesystems (where POSIX file attributes are
+     * unsupported), falls back to {@link File#createNewFile()}. On Windows, new files inherit the
+     * owner-only NTFS ACL set on {@code dataDirectory}.
+     *
+     * @return {@code true} if a new file was created, or {@code false} if the path already existed
+     */
     private static boolean createDataFile(Path dataPath) throws IOException {
       if (!IS_WINDOWS && dataPath.getFileSystem().supportedFileAttributeViews().contains("posix")) {
         try {
           Files.createFile(dataPath, PosixFilePermissions.asFileAttribute(OWNER_FILE_PERMISSIONS));
           return true;
         } catch (FileAlreadyExistsException e) {
+          // Path already exists (including symlinks). Let the caller validate and load it.
           return false;
         }
       }
@@ -191,10 +219,19 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
     }
   }
 
+  /**
+   * Attempts to set the given data file's POSIX permissions to owner-only read/write ({@code
+   * rw-------}).
+   *
+   * @param path the data file whose permissions to modify
+   * @throws IOException if the permissions can't be set
+   */
   private static void setFilePermissionsToOwnerOnly(Path path) throws IOException {
     try {
       Files.setPosixFilePermissions(path, OWNER_FILE_PERMISSIONS);
     } catch (RuntimeException exception) {
+      // Wrap UnsupportedOperationException or SecurityException into IOException to match
+      // setPermissionsToOwnerOnly.
       throw new IOException("Unable to set permissions for " + path, exception);
     }
   }
