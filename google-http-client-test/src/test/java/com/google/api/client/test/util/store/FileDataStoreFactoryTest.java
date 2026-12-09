@@ -17,12 +17,20 @@ package com.google.api.client.test.util.store;
 import static java.nio.file.Files.createTempDirectory;
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import com.google.api.client.util.store.DataStore;
 import com.google.api.client.util.store.FileDataStoreFactory;
 import com.google.common.collect.ImmutableSet;
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.FileSystems;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.PosixFilePermission;
+import java.nio.file.attribute.PosixFilePermissions;
+import java.util.EnumSet;
+import java.util.Set;
 import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.junit.runners.JUnit4;
@@ -52,5 +60,117 @@ public class FileDataStoreFactoryTest extends AbstractDataStoreFactoryTest {
         new FileDataStoreFactory(factory.getDataDirectory()).getDataStore("foo").keySet());
     store.clear();
     assertTrue(new FileDataStoreFactory(factory.getDataDirectory()).getDataStore("foo").isEmpty());
+  }
+
+  @Test
+  public void testNewDirectoryAndDataFileHaveOwnerOnlyPermissions() throws IOException {
+    if (!FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+      return;
+    }
+    Path parentDir = createTempDirectory("temp-parent");
+    parentDir.toFile().deleteOnExit();
+    File newDataDir = new File(parentDir.toFile(), "new-store-dir");
+    newDataDir.deleteOnExit();
+
+    FileDataStoreFactory factory = new FileDataStoreFactory(newDataDir);
+    factory.getDataStore("credentials");
+
+    Set<PosixFilePermission> dirPermissions = Files.getPosixFilePermissions(newDataDir.toPath());
+    assertEquals(
+        EnumSet.of(
+            PosixFilePermission.OWNER_READ,
+            PosixFilePermission.OWNER_WRITE,
+            PosixFilePermission.OWNER_EXECUTE),
+        dirPermissions);
+
+    File dataFile = new File(newDataDir, "credentials");
+    dataFile.deleteOnExit();
+    Set<PosixFilePermission> filePermissions = Files.getPosixFilePermissions(dataFile.toPath());
+    assertEquals(
+        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+        filePermissions);
+  }
+
+  @Test
+  public void testExistingDataFilePermissionsAreTightened() throws IOException {
+    if (!FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+      return;
+    }
+    FileDataStoreFactory factory = newDataStoreFactory();
+    factory.getDataStore("credentials");
+    Path dataFile = new File(factory.getDataDirectory(), "credentials").toPath();
+    Files.setPosixFilePermissions(dataFile, PosixFilePermissions.fromString("rw-rw-rw-"));
+
+    new FileDataStoreFactory(factory.getDataDirectory()).getDataStore("credentials");
+
+    Set<PosixFilePermission> filePermissions = Files.getPosixFilePermissions(dataFile);
+    assertEquals(
+        EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+        filePermissions);
+  }
+
+  @Test
+  public void testDirectoryAsDataFileIsRejectedWithoutModifyingPermissions() throws IOException {
+    FileDataStoreFactory factory = newDataStoreFactory();
+    File dir = new File(factory.getDataDirectory(), "existing_dir");
+    assertTrue(dir.mkdir());
+    dir.deleteOnExit();
+    boolean isPosix = FileSystems.getDefault().supportedFileAttributeViews().contains("posix");
+    Set<PosixFilePermission> originalPermissions = PosixFilePermissions.fromString("rwxr-xr-x");
+    if (isPosix) {
+      Files.setPosixFilePermissions(dir.toPath(), originalPermissions);
+    }
+
+    try {
+      factory.getDataStore("existing_dir");
+      fail("expected IOException for directory");
+    } catch (IOException expected) {
+      // expected
+    }
+
+    if (isPosix) {
+      assertEquals(originalPermissions, Files.getPosixFilePermissions(dir.toPath()));
+    }
+  }
+
+  @Test
+  public void testSaveRecreatesDeletedDataFileWithOwnerOnlyPermissions() throws IOException {
+    FileDataStoreFactory factory = newDataStoreFactory();
+    DataStore<String> store = factory.getDataStore("credentials");
+    File dataFile = new File(factory.getDataDirectory(), "credentials");
+    assertTrue(dataFile.delete());
+
+    store.set("k", "v");
+
+    if (FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+      assertEquals(
+          EnumSet.of(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE),
+          Files.getPosixFilePermissions(dataFile.toPath()));
+    }
+    assertEquals(
+        "v",
+        new FileDataStoreFactory(factory.getDataDirectory()).getDataStore("credentials").get("k"));
+  }
+
+  @Test
+  public void testSaveRejectsReplacedSymbolicLink() throws IOException {
+    if (!FileSystems.getDefault().supportedFileAttributeViews().contains("posix")) {
+      return;
+    }
+    FileDataStoreFactory factory = newDataStoreFactory();
+    DataStore<String> store = factory.getDataStore("credentials");
+    File dataFile = new File(factory.getDataDirectory(), "credentials");
+    File target = File.createTempFile("target", null);
+    target.deleteOnExit();
+    assertTrue(dataFile.delete());
+    Files.createSymbolicLink(dataFile.toPath(), target.toPath());
+
+    try {
+      store.set("k", "v");
+      fail("expected IOException when data file is replaced by a symbolic link");
+    } catch (IOException expected) {
+      // expected
+    }
+    assertEquals(0L, target.length());
   }
 }
