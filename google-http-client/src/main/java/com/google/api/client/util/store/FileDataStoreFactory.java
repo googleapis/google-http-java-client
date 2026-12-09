@@ -166,11 +166,16 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
       }
     }
 
+    /**
+     * Validates that an existing data file path is a regular file and not a symbolic link before
+     * modifying permissions, reading, or writing. Rejecting non-regular files up front prevents
+     * stripping the execute bit from a pre-existing subdirectory whose name matches the store ID.
+     */
     private void validateExistingDataFile(Path dataPath) throws IOException {
+      // Re-check symbolic links (including broken symlinks via Files.isSymbolicLink).
       if (IOUtils.isSymbolicLink(dataFile) || Files.isSymbolicLink(dataPath)) {
         throw new IOException("unable to use a symbolic link: " + dataFile);
       }
-      // Reject directories and other non-regular files before changing permissions or writing.
       if (!Files.isRegularFile(dataPath, LinkOption.NOFOLLOW_LINKS)) {
         throw new IOException("unable to use a non-regular file: " + dataFile);
       }
@@ -200,8 +205,15 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
       return dataPath.toFile().createNewFile();
     }
 
+    /**
+     * Opens an existing data file for overwriting without creating a new file.
+     *
+     * <p>Omitting {@link StandardOpenOption#CREATE} ensures {@link #save()} never silently creates
+     * a missing file with default umask permissions. On POSIX filesystems, {@link
+     * LinkOption#NOFOLLOW_LINKS} ensures the open fails if the path was replaced with a symbolic
+     * link; it is omitted on Windows and other non-POSIX filesystems where it is unsupported.
+     */
     private static OutputStream openForWrite(Path dataPath) throws IOException {
-      // Omit CREATE so save() never creates a file with default umask permissions.
       if (isPosix(dataPath)) {
         return Files.newOutputStream(
             dataPath,
@@ -221,9 +233,12 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
       if (IOUtils.isSymbolicLink(dataFile) || Files.isSymbolicLink(dataPath)) {
         throw new IOException("unable to use a symbolic link: " + dataFile);
       }
+      // Recreate the file atomically with owner-only permissions if it was removed externally, or
+      // validate that the existing path is still a regular file before overwriting it.
       if (!createDataFile(dataPath)) {
         validateExistingDataFile(dataPath);
       }
+      // IOUtils.serialize closes the output stream in a finally block.
       IOUtils.serialize(keyValueMap, openForWrite(dataPath));
     }
 
@@ -233,6 +248,11 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
     }
   }
 
+  /**
+   * Returns whether POSIX file permissions should be used for {@code path}. Returns {@code false}
+   * on Windows (which configures NTFS ACLs via {@link #setPermissionsToOwnerOnlyWindows}) and on
+   * non-POSIX filesystems (where POSIX attributes throw {@link UnsupportedOperationException}).
+   */
   private static boolean isPosix(Path path) {
     return !IS_WINDOWS && path.getFileSystem().supportedFileAttributeViews().contains("posix");
   }
