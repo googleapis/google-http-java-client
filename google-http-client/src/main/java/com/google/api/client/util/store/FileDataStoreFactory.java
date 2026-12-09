@@ -21,13 +21,15 @@ import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import java.io.File;
 import java.io.FileInputStream;
-import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.OutputStream;
 import java.io.Serializable;
 import java.nio.file.FileAlreadyExistsException;
 import java.nio.file.Files;
+import java.nio.file.LinkOption;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.nio.file.attribute.AclEntry;
 import java.nio.file.attribute.AclEntryPermission;
 import java.nio.file.attribute.AclEntryType;
@@ -97,7 +99,7 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
     // never briefly exist with broader default umask permissions. Skip POSIX attributes on Windows
     // (where NTFS ACLs are applied below instead of POSIX mode bits) and on non-POSIX filesystems
     // (where passing PosixFilePermissions throws UnsupportedOperationException).
-    if (!IS_WINDOWS && dirPath.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+    if (isPosix(dirPath)) {
       Files.createDirectories(dirPath, PosixFilePermissions.asFileAttribute(OWNER_DIR_PERMISSIONS));
     } else if (!dataDirectory.exists() && !dataDirectory.mkdirs()) {
       throw new IOException("unable to create directory: " + dataDirectory);
@@ -151,21 +153,26 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
         // save the credentials to create a new file
         save();
       } else {
-        // File already existed. Re-check symbolic links (including broken symlinks via
-        // Files.isSymbolicLink) in case a symlink appeared before createDataFile ran.
-        if (IOUtils.isSymbolicLink(dataFile) || Files.isSymbolicLink(dataPath)) {
-          throw new IOException("unable to use a symbolic link: " + dataFile);
-        }
+        validateExistingDataFile(dataPath);
         // On POSIX filesystems, restrict pre-existing data files (for example, created by earlier
         // versions with default umask permissions) to 0600 before reading them. Windows skips this
         // because POSIX mode bits do not apply and files inside dataDirectory inherit its
         // owner-only NTFS ACL.
-        if (!IS_WINDOWS
-            && dataPath.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+        if (isPosix(dataPath)) {
           setFilePermissionsToOwnerOnly(dataPath);
         }
         // load credentials from existing file
         keyValueMap = IOUtils.deserialize(new FileInputStream(dataFile));
+      }
+    }
+
+    private void validateExistingDataFile(Path dataPath) throws IOException {
+      if (IOUtils.isSymbolicLink(dataFile) || Files.isSymbolicLink(dataPath)) {
+        throw new IOException("unable to use a symbolic link: " + dataFile);
+      }
+      // Reject directories and other non-regular files before changing permissions or writing.
+      if (!Files.isRegularFile(dataPath, LinkOption.NOFOLLOW_LINKS)) {
+        throw new IOException("unable to use a non-regular file: " + dataFile);
       }
     }
 
@@ -181,27 +188,53 @@ public class FileDataStoreFactory extends AbstractDataStoreFactory {
      * @return {@code true} if a new file was created, or {@code false} if the path already existed
      */
     private static boolean createDataFile(Path dataPath) throws IOException {
-      if (!IS_WINDOWS && dataPath.getFileSystem().supportedFileAttributeViews().contains("posix")) {
+      if (isPosix(dataPath)) {
         try {
           Files.createFile(dataPath, PosixFilePermissions.asFileAttribute(OWNER_FILE_PERMISSIONS));
           return true;
         } catch (FileAlreadyExistsException e) {
-          // Path already exists (including symlinks). Let the caller validate and load it.
+          // Path already exists (including symlinks). Let the caller validate it.
           return false;
         }
       }
       return dataPath.toFile().createNewFile();
     }
 
+    private static OutputStream openForWrite(Path dataPath) throws IOException {
+      // Omit CREATE so save() never creates a file with default umask permissions.
+      if (isPosix(dataPath)) {
+        return Files.newOutputStream(
+            dataPath,
+            StandardOpenOption.WRITE,
+            StandardOpenOption.TRUNCATE_EXISTING,
+            LinkOption.NOFOLLOW_LINKS);
+      }
+      return Files.newOutputStream(
+          dataPath, StandardOpenOption.WRITE, StandardOpenOption.TRUNCATE_EXISTING);
+    }
+
     @Override
     public void save() throws IOException {
-      IOUtils.serialize(keyValueMap, new FileOutputStream(dataFile));
+      // Use Paths.get(getAbsolutePath()) instead of File.toPath() for Android API 19 Animal
+      // Sniffer compatibility.
+      Path dataPath = Paths.get(dataFile.getAbsolutePath());
+      if (IOUtils.isSymbolicLink(dataFile) || Files.isSymbolicLink(dataPath)) {
+        throw new IOException("unable to use a symbolic link: " + dataFile);
+      }
+      if (!createDataFile(dataPath)) {
+        validateExistingDataFile(dataPath);
+      }
+      IOUtils.serialize(keyValueMap, openForWrite(dataPath));
     }
 
     @Override
     public FileDataStoreFactory getDataStoreFactory() {
       return (FileDataStoreFactory) super.getDataStoreFactory();
     }
+  }
+
+  private static boolean isPosix(Path path) {
+    return !IS_WINDOWS && path.getFileSystem().supportedFileAttributeViews().contains("posix");
   }
 
   /**
