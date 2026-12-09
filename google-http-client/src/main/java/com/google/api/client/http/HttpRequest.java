@@ -29,6 +29,9 @@ import io.opencensus.trace.Span;
 import io.opencensus.trace.Tracer;
 import java.io.IOException;
 import java.io.InputStream;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
 import java.util.Properties;
 import java.util.concurrent.Callable;
 import java.util.concurrent.Executor;
@@ -1163,9 +1166,16 @@ public final class HttpRequest {
    * Sets up this request object to handle the necessary redirect if redirects are turned on, it is
    * a redirect status code and the header has a location.
    *
-   * <p>When the status code is {@code 303} the method on the request is changed to a GET as per the
-   * RFC2616 specification. On a redirect, it also removes the {@code "Authorization"} and all
-   * {@code "If-*"} request headers.
+   * <p>When the status code is {@code 303}, or {@code 301}/{@code 302} for a {@code POST} request,
+   * the method is changed to {@code GET} and any request body and content headers are removed. Non-
+   * {@code GET}/{@code HEAD}/{@code POST} requests carrying a body are not redirected on {@code
+   * 301}/{@code 302}. Redirects to non-HTTP(S) schemes or {@code https} to {@code http} downgrades
+   * are refused.
+   *
+   * <p>On any redirect, {@code "Authorization"} and {@code "If-*"} headers are removed. On
+   * cross-origin redirects, {@code "Proxy-Authorization"}, {@code "Cookie"}, {@code
+   * "Metadata-Flavor"}, and {@code "x-goog-*"} headers are also removed and the execute interceptor
+   * and unsuccessful response handler are cleared.
    *
    * <p>Upgrade warning: When handling a status code of 303, {@link #handleRedirect(int,
    * HttpHeaders)} now correctly removes any content from the body of the new request, as GET
@@ -1176,27 +1186,137 @@ public final class HttpRequest {
    */
   public boolean handleRedirect(int statusCode, HttpHeaders responseHeaders) {
     String redirectLocation = responseHeaders.getLocation();
-    if (getFollowRedirects()
-        && HttpStatusCodes.isRedirect(statusCode)
-        && redirectLocation != null) {
-      // resolve the redirect location relative to the current location
-      setUrl(new GenericUrl(url.toURL(redirectLocation), useRawRedirectUrls));
-      // on 303 change method to GET
-      if (statusCode == HttpStatusCodes.STATUS_CODE_SEE_OTHER) {
-        setRequestMethod(HttpMethods.GET);
-        // GET requests do not support non-zero content length
-        setContent(null);
-      }
-      // remove Authorization and If-* headers
-      headers.setAuthorization((String) null);
-      headers.setIfMatch((String) null);
-      headers.setIfNoneMatch((String) null);
-      headers.setIfModifiedSince((String) null);
-      headers.setIfUnmodifiedSince((String) null);
-      headers.setIfRange((String) null);
-      return true;
+    if (!getFollowRedirects()
+        || !HttpStatusCodes.isRedirect(statusCode)
+        || redirectLocation == null
+        || isRefusedBodyReplay(statusCode)) {
+      return false;
     }
-    return false;
+
+    GenericUrl currentUrl = this.url;
+    GenericUrl targetUrl = new GenericUrl(currentUrl.toURL(redirectLocation), useRawRedirectUrls);
+    if (!isAllowedRedirectScheme(currentUrl.getScheme(), targetUrl.getScheme())) {
+      return false;
+    }
+
+    setUrl(targetUrl);
+    if (shouldConvertToGet(statusCode)) {
+      setRequestMethod(HttpMethods.GET);
+      clearRequestBody();
+    }
+
+    boolean crossOrigin = !isSameOrigin(currentUrl, targetUrl);
+    stripRedirectHeaders(crossOrigin);
+    if (crossOrigin) {
+      // Prevent interceptors or 401 refresh handlers from re-injecting credentials cross-origin.
+      setInterceptor(null);
+      setUnsuccessfulResponseHandler(null);
+    }
+    return true;
+  }
+
+  private boolean isRefusedBodyReplay(int statusCode) {
+    // Never replay PUT/PATCH bodies on 301/302 or silently rewrite non-POST writes to GET.
+    return isMovedOrFound(statusCode)
+        && content != null
+        && !HttpMethods.POST.equals(requestMethod)
+        && !HttpMethods.GET.equals(requestMethod)
+        && !HttpMethods.HEAD.equals(requestMethod);
+  }
+
+  private boolean shouldConvertToGet(int statusCode) {
+    return statusCode == HttpStatusCodes.STATUS_CODE_SEE_OTHER
+        || (isMovedOrFound(statusCode) && HttpMethods.POST.equals(requestMethod));
+  }
+
+  private static boolean isMovedOrFound(int statusCode) {
+    return statusCode == HttpStatusCodes.STATUS_CODE_MOVED_PERMANENTLY
+        || statusCode == HttpStatusCodes.STATUS_CODE_FOUND;
+  }
+
+  private void clearRequestBody() {
+    setContent(null);
+    setEncoding(null);
+    headers.setContentType(null);
+    headers.setContentLength(null);
+    headers.setContentEncoding(null);
+    headers.setContentMD5(null);
+    headers.setContentRange(null);
+  }
+
+  private void stripRedirectHeaders(boolean crossOrigin) {
+    headers.setAuthorization((String) null);
+    headers.setIfMatch((String) null);
+    headers.setIfNoneMatch((String) null);
+    headers.setIfModifiedSince((String) null);
+    headers.setIfUnmodifiedSince((String) null);
+    headers.setIfRange((String) null);
+    if (!crossOrigin) {
+      return;
+    }
+
+    List<String> sensitiveKeys = new ArrayList<String>();
+    for (String key : headers.keySet()) {
+      if (isCrossOriginSensitiveHeader(key)) {
+        sensitiveKeys.add(key);
+      }
+    }
+    for (String key : sensitiveKeys) {
+      if (headers.getClassInfo().getFieldInfo(key) != null) {
+        headers.set(key, null);
+      } else {
+        headers.remove(key);
+      }
+    }
+  }
+
+  private static boolean isCrossOriginSensitiveHeader(String name) {
+    if (name == null) {
+      return false;
+    }
+    String lower = name.toLowerCase(Locale.US);
+    return lower.startsWith("x-goog-")
+        || "metadata-flavor".equals(lower)
+        || "proxy-authorization".equals(lower)
+        || "cookie".equals(lower);
+  }
+
+  /** Allows http or https targets unless downgrading from https; rejects all other schemes. */
+  private static boolean isAllowedRedirectScheme(String currentScheme, String targetScheme) {
+    if (!"http".equalsIgnoreCase(targetScheme) && !"https".equalsIgnoreCase(targetScheme)) {
+      return false;
+    }
+    if ("https".equalsIgnoreCase(currentScheme) && "http".equalsIgnoreCase(targetScheme)) {
+      return false;
+    }
+    return true;
+  }
+
+  private static boolean isSameOrigin(GenericUrl first, GenericUrl second) {
+    String firstScheme = first.getScheme();
+    String secondScheme = second.getScheme();
+    if (firstScheme == null || !firstScheme.equalsIgnoreCase(secondScheme)) {
+      return false;
+    }
+    String firstHost = first.getHost();
+    String secondHost = second.getHost();
+    if (firstHost == null || !firstHost.equalsIgnoreCase(secondHost)) {
+      return false;
+    }
+    return effectivePort(first) == effectivePort(second);
+  }
+
+  private static int effectivePort(GenericUrl url) {
+    if (url.getPort() != -1) {
+      return url.getPort();
+    }
+    if ("https".equalsIgnoreCase(url.getScheme())) {
+      return 443;
+    }
+    if ("http".equalsIgnoreCase(url.getScheme())) {
+      return 80;
+    }
+    return -1;
   }
 
   /**
