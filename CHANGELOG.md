@@ -1,5 +1,21 @@
 # Changelog
 
+## [2.2.1](https://github.com/googleapis/google-http-java-client/compare/v2.2.0...v2.2.1) (2026-12-10)
+
+
+### Bug Fixes
+
+* Check field value is non-null in GenericData.containsKey ([#2191](https://github.com/googleapis/google-http-java-client/issues/2191)) ([3a590c1](https://github.com/googleapis/google-http-java-client/commit/3a590c1f783411cbfe1c617c95c2ee1da8625c9a))
+* Create FileDataStoreFactory directories and files with owner-only permissions on POSIX ([#2201](https://github.com/googleapis/google-http-java-client/issues/2201)) ([fed86fd](https://github.com/googleapis/google-http-java-client/commit/fed86fd798804b0b3c72caabaffc17247d70db54))
+* **deps:** Build and release with dependencies from Airlock only ([#2195](https://github.com/googleapis/google-http-java-client/issues/2195)) ([8ca1243](https://github.com/googleapis/google-http-java-client/commit/8ca12430b13792b63316a1f1adbf6c7c29539294))
+* **deps:** Replace jaxen 1.1.6 and exclude xmlParserAPIs 2.6.2 for Airlock ([#2197](https://github.com/googleapis/google-http-java-client/issues/2197)) ([46bff64](https://github.com/googleapis/google-http-java-client/commit/46bff643fcee7c23400046ceba9aa0848f01081a))
+* Harden HttpRequest.handleRedirect for 301/302 and cross-origin redirects ([#2200](https://github.com/googleapis/google-http-java-client/issues/2200)) ([d7a0e0b](https://github.com/googleapis/google-http-java-client/commit/d7a0e0b1f30aafdab866b7c425b21bf9dfd0df33)), refs [#2181](https://github.com/googleapis/google-http-java-client/issues/2181)
+
+
+### Dependencies
+
+* Update dependency com.fasterxml.jackson.core:jackson-core to v2.18.11 [security] ([#2196](https://github.com/googleapis/google-http-java-client/issues/2196)) ([d61dfdc](https://github.com/googleapis/google-http-java-client/commit/d61dfdc2a88f873c804c901e3e8fbcbef5e5323d))
+
 ## [2.2.0](https://github.com/googleapis/google-http-java-client/compare/v2.1.1...v2.2.0) (2026-07-20)
 
 
