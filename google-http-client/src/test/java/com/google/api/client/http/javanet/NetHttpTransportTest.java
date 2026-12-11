@@ -37,6 +37,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.InetSocketAddress;
+import java.net.Proxy;
 import java.net.URL;
 import java.security.KeyStore;
 import java.security.NoSuchAlgorithmException;
@@ -194,7 +195,11 @@ public class NetHttpTransportTest {
     private final ExecutorService executorService;
 
     public FakeServer(HttpHandler httpHandler) throws IOException {
-      this.server = HttpServer.create(new InetSocketAddress(0), 0);
+      this(new InetSocketAddress(0), httpHandler);
+    }
+
+    private FakeServer(InetSocketAddress address, HttpHandler httpHandler) throws IOException {
+      this.server = HttpServer.create(address, 0);
       this.executorService = Executors.newFixedThreadPool(1);
       server.setExecutor(this.executorService);
       server.createContext("/", httpHandler);
@@ -210,6 +215,88 @@ public class NetHttpTransportTest {
       this.server.stop(0);
       this.executorService.shutdownNow();
     }
+  }
+
+  @Test(timeout = 10_000L)
+  public void testSystemProxyHonoursNonProxyHosts() throws IOException {
+    String[] propertyNames = {
+      "com.google.api.client.should_use_proxy",
+      "https.proxyHost",
+      "https.proxyPort",
+      "http.nonProxyHosts"
+    };
+    String[] previousValues = new String[propertyNames.length];
+    for (int i = 0; i < propertyNames.length; i++) {
+      previousValues[i] = System.getProperty(propertyNames[i]);
+    }
+
+    InetSocketAddress loopback = new InetSocketAddress("127.0.0.1", 0);
+    try (FakeServer origin = new FakeServer(loopback, respondsWith("origin"));
+        FakeServer proxy = new FakeServer(loopback, respondsWith("proxy"))) {
+      System.setProperty("com.google.api.client.should_use_proxy", "true");
+      System.setProperty("https.proxyHost", "127.0.0.1");
+      System.setProperty("https.proxyPort", Integer.toString(proxy.getPort()));
+
+      Proxy explicitProxy =
+          new Proxy(Proxy.Type.HTTP, new InetSocketAddress("127.0.0.1", origin.getPort()));
+      NetHttpTransport.Builder builder = new NetHttpTransport.Builder().setProxy(explicitProxy);
+      for (NetHttpTransport transport :
+          new NetHttpTransport[] {new NetHttpTransport(), builder.build()}) {
+        System.setProperty("http.nonProxyHosts", "*.internal.invalid||127.*");
+        assertEquals("origin", getBody(transport, "127.0.0.1", origin.getPort()));
+        assertEquals("proxy", getBody(transport, "localhost", origin.getPort()));
+        System.clearProperty("http.nonProxyHosts");
+        assertEquals("proxy", getBody(transport, "127.0.0.1", origin.getPort()));
+      }
+
+      System.clearProperty("com.google.api.client.should_use_proxy");
+      System.setProperty("http.nonProxyHosts", "*");
+      assertEquals("proxy", getBody(builder.build(), "127.0.0.1", origin.getPort()));
+      assertEquals(
+          "origin",
+          getBody(
+              new NetHttpTransport.Builder().setProxy(explicitProxy).build(),
+              "127.0.0.1",
+              proxy.getPort()));
+    } finally {
+      for (int i = 0; i < propertyNames.length; i++) {
+        if (previousValues[i] == null) {
+          System.clearProperty(propertyNames[i]);
+        } else {
+          System.setProperty(propertyNames[i], previousValues[i]);
+        }
+      }
+    }
+  }
+
+  private static String getBody(NetHttpTransport transport, String host, int port)
+      throws IOException {
+    GenericUrl url = new GenericUrl("http://" + host + ":" + port + "/");
+    HttpResponse response =
+        transport
+            .createRequestFactory()
+            .buildGetRequest(url)
+            .setConnectTimeout(2000)
+            .setReadTimeout(2000)
+            .execute();
+    try {
+      return response.parseAsString();
+    } finally {
+      response.disconnect();
+    }
+  }
+
+  private static HttpHandler respondsWith(final String body) {
+    return new HttpHandler() {
+      @Override
+      public void handle(HttpExchange exchange) throws IOException {
+        byte[] bytes = StringUtils.getBytesUtf8(body);
+        exchange.sendResponseHeaders(200, bytes.length);
+        try (OutputStream out = exchange.getResponseBody()) {
+          out.write(bytes);
+        }
+      }
+    };
   }
 
   @Test(timeout = 10_000L)
