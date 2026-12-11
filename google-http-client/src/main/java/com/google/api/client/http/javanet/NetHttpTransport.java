@@ -49,6 +49,11 @@ import javax.net.ssl.TrustManagerFactory;
  * <p>We honor the default global caching behavior. To change the default behavior use {@link
  * HttpURLConnection#setDefaultUseCaches(boolean)}.
  *
+ * <p>When {@code com.google.api.client.should_use_proxy} is set, the transport reads {@code
+ * https.proxyHost} and {@code https.proxyPort} at creation. It checks {@code http.nonProxyHosts}
+ * when opening a connection and connects directly to hosts matching the configured list. An unset
+ * or empty list sends all requests through the proxy.
+ *
  * <p>Implementation is thread-safe. For maximum efficiency, applications should use a single
  * globally-shared instance of the HTTP transport.
  *
@@ -143,7 +148,7 @@ public final class NetHttpTransport extends HttpTransport {
   private ConnectionFactory getConnectionFactory(ConnectionFactory connectionFactory) {
     if (connectionFactory == null) {
       if (System.getProperty(SHOULD_USE_PROXY_FLAG) != null) {
-        return new DefaultConnectionFactory(defaultProxy());
+        return new SystemProxyConnectionFactory(defaultProxy());
       }
       return new DefaultConnectionFactory();
     }
@@ -481,6 +486,11 @@ public final class NetHttpTransport extends HttpTransport {
     public NetHttpTransport build() {
       if (System.getProperty(SHOULD_USE_PROXY_FLAG) != null) {
         setProxy(defaultProxy());
+        return new NetHttpTransport(
+            new SystemProxyConnectionFactory(proxy),
+            resolveSslSocketFactory(),
+            hostnameVerifier,
+            isMtls);
       }
       SSLSocketFactory resolvedFactory = resolveSslSocketFactory();
       return this.proxy == null
