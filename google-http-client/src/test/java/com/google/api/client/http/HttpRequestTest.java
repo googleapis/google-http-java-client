@@ -1327,4 +1327,40 @@ public class HttpRequestTest {
         String.format("the loaded version '%s' did not match the acceptable pattern", version),
         version.matches(acceptableVersionPattern));
   }
+
+  @Test
+  public void testExecute_disconnectsWhenResponseConstructionFails() throws Exception {
+    final boolean[] disconnected = {false};
+    final MockLowLevelHttpResponse response =
+        new MockLowLevelHttpResponse() {
+          @Override
+          public String getContentEncoding() {
+            throw new RuntimeException("simulated failure");
+          }
+
+          @Override
+          public void disconnect() {
+            disconnected[0] = true;
+          }
+        };
+    MockHttpTransport transport =
+        new MockHttpTransport() {
+          @Override
+          public LowLevelHttpRequest buildRequest(String method, String url) {
+            return new MockLowLevelHttpRequest() {
+              @Override
+              public LowLevelHttpResponse execute() {
+                return response;
+              }
+            };
+          }
+        };
+    try {
+      transport.createRequestFactory().buildGetRequest(HttpTesting.SIMPLE_GENERIC_URL).execute();
+      fail("expected RuntimeException");
+    } catch (RuntimeException e) {
+      assertEquals("simulated failure", e.getMessage());
+    }
+    assertTrue("low-level response was not disconnected", disconnected[0]);
+  }
 }
