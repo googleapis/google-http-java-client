@@ -31,12 +31,17 @@ import com.google.api.client.util.StringUtils;
 import com.sun.net.httpserver.HttpExchange;
 import com.sun.net.httpserver.HttpHandler;
 import com.sun.net.httpserver.HttpServer;
+import java.io.BufferedReader;
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
 import java.net.URL;
 import java.security.KeyStore;
 import java.security.NoSuchAlgorithmException;
@@ -210,6 +215,59 @@ public class NetHttpTransportTest {
       this.server.stop(0);
       this.executorService.shutdownNow();
     }
+  }
+
+  @Test(timeout = 10_000L)
+  public void testExecuteWithInvalidContentLengthThrowsIOException() throws Exception {
+    for (String contentLength : new String[] {"abc", "", "99999999999999999999"}) {
+      try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress())) {
+        Thread responder =
+            startRawResponder(
+                server,
+                "HTTP/1.1 200 OK\r\n"
+                    + "Content-Length: "
+                    + contentLength
+                    + "\r\n"
+                    + "Connection: close\r\n"
+                    + "\r\n"
+                    + "ok");
+        GenericUrl url = new GenericUrl("http://localhost/");
+        url.setPort(server.getLocalPort());
+        try {
+          new NetHttpTransport().createRequestFactory().buildGetRequest(url).execute();
+          fail("expected " + IOException.class + " for Content-Length: " + contentLength);
+        } catch (IOException e) {
+          assertTrue(e.getMessage(), e.getMessage().contains("Content-Length"));
+        }
+        responder.join();
+      }
+    }
+  }
+
+  /** Answers one connection on {@code server} with {@code rawResponse}, written byte for byte. */
+  private static Thread startRawResponder(final ServerSocket server, final String rawResponse) {
+    Thread thread =
+        new Thread(
+            new Runnable() {
+              @Override
+              public void run() {
+                try (Socket socket = server.accept()) {
+                  BufferedReader in =
+                      new BufferedReader(new InputStreamReader(socket.getInputStream(), "UTF-8"));
+                  String line;
+                  while ((line = in.readLine()) != null && !line.isEmpty()) {
+                    // Read the request headers before answering.
+                  }
+                  OutputStream out = socket.getOutputStream();
+                  out.write(StringUtils.getBytesUtf8(rawResponse));
+                  out.flush();
+                } catch (IOException e) {
+                  // The client may close the connection early; nothing to do.
+                }
+              }
+            });
+    thread.start();
+    return thread;
   }
 
   @Test(timeout = 10_000L)

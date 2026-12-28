@@ -28,6 +28,7 @@ final class NetHttpResponse extends LowLevelHttpResponse {
   private final HttpURLConnection connection;
   private final int responseCode;
   private final String responseMessage;
+  private final long contentLength;
   private final ArrayList<String> headerNames = new ArrayList<String>();
   private final ArrayList<String> headerValues = new ArrayList<String>();
 
@@ -36,6 +37,7 @@ final class NetHttpResponse extends LowLevelHttpResponse {
     int responseCode = connection.getResponseCode();
     this.responseCode = responseCode == -1 ? 0 : responseCode;
     responseMessage = connection.getResponseMessage();
+    contentLength = parseContentLength(connection.getHeaderField("Content-Length"));
     List<String> headerNames = this.headerNames;
     List<String> headerValues = this.headerValues;
     for (Map.Entry<String, List<String>> entry : connection.getHeaderFields().entrySet()) {
@@ -94,8 +96,38 @@ final class NetHttpResponse extends LowLevelHttpResponse {
 
   @Override
   public long getContentLength() {
-    String string = connection.getHeaderField("Content-Length");
-    return string == null ? -1 : Long.parseLong(string);
+    return contentLength;
+  }
+
+  /**
+   * Returns the value of a {@code Content-Length} response header, or {@code -1} if there is none.
+   *
+   * <p>A {@code Content-Length} value must be a non-negative decimal number. Any other value makes
+   * the message framing invalid, and RFC 9112 section 6.3 requires a client to treat that as an
+   * unrecoverable error, so it is reported as an {@link IOException}.
+   */
+  private static long parseContentLength(String value) throws IOException {
+    if (value == null) {
+      return -1;
+    }
+    if (!value.isEmpty()) {
+      boolean allDigits = true;
+      for (int i = 0; i < value.length(); i++) {
+        char c = value.charAt(i);
+        if (c < '0' || c > '9') {
+          allDigits = false;
+          break;
+        }
+      }
+      if (allDigits) {
+        try {
+          return Long.parseLong(value);
+        } catch (NumberFormatException e) {
+          // Too large for a long; reported below.
+        }
+      }
+    }
+    throw new IOException("Invalid Content-Length header in response: \"" + value + "\"");
   }
 
   @Override

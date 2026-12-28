@@ -15,6 +15,8 @@
 package com.google.api.client.http.javanet;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.fail;
 
 import com.google.api.client.testing.http.javanet.MockHttpURLConnection;
 import com.google.api.client.util.StringUtils;
@@ -123,5 +125,46 @@ public class NetHttpResponseTest {
     assertEquals(9, is.skip(9));
     // expect EOF, not an exception
     assertEquals(-1, is.read());
+  }
+
+  @Test
+  public void testGetContentLength() throws IOException {
+    assertEquals(-1, newResponseWithContentLength(null).getContentLength());
+    assertEquals(0, newResponseWithContentLength("0").getContentLength());
+    assertEquals(10, newResponseWithContentLength("10").getContentLength());
+    assertEquals(
+        Long.MAX_VALUE,
+        newResponseWithContentLength(Long.toString(Long.MAX_VALUE)).getContentLength());
+  }
+
+  @Test
+  public void testInvalidContentLength() {
+    subtestInvalidContentLength("abc");
+    subtestInvalidContentLength("");
+    subtestInvalidContentLength("99999999999999999999");
+    subtestInvalidContentLength("-1");
+    subtestInvalidContentLength("+10");
+    subtestInvalidContentLength("10abc");
+  }
+
+  private void subtestInvalidContentLength(String contentLength) {
+    try {
+      newResponseWithContentLength(contentLength);
+      fail("expected " + IOException.class + " for Content-Length: " + contentLength);
+    } catch (IOException e) {
+      assertTrue(e.getMessage(), e.getMessage().contains("Content-Length"));
+    }
+  }
+
+  private static NetHttpResponse newResponseWithContentLength(String contentLength)
+      throws IOException {
+    MockHttpURLConnection connection =
+        new MockHttpURLConnection(null)
+            .setResponseCode(200)
+            .setInputStream(new ByteArrayInputStream(StringUtils.getBytesUtf8("0123456789")));
+    if (contentLength != null) {
+      connection.addHeader("Content-Length", contentLength);
+    }
+    return new NetHttpResponse(connection);
   }
 }
