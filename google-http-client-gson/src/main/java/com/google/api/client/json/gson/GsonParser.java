@@ -40,6 +40,17 @@ class GsonParser extends JsonParser {
   private JsonToken currentToken;
   private String currentText;
 
+  // Input limits matching the defaults the Jackson 2 based factory path enforces
+  // (StreamReadConstraints: maximum nesting depth 1000, maximum string length
+  // 20,000,000, maximum number length 1000). Without them this path accepted
+  // unbounded input: deeply nested documents overflowed the stack and oversized
+  // strings were allocated whole, where the Jackson path fails fast.
+  private static final int MAX_NESTING_DEPTH = 1000;
+  private static final int MAX_STRING_LENGTH = 20000000;
+  private static final int MAX_NUMBER_LENGTH = 1000;
+
+  private int depth;
+
   GsonParser(GsonFactory factory, JsonReader reader) {
     this.factory = factory;
     this.reader = reader;
@@ -204,6 +215,25 @@ class GsonParser extends JsonParser {
       default:
         currentText = null;
         currentToken = null;
+    }
+    if (currentToken == JsonToken.START_ARRAY || currentToken == JsonToken.START_OBJECT) {
+      if (++depth > MAX_NESTING_DEPTH) {
+        throw new IOException(
+            "Document nesting depth exceeds the maximum allowed (" + MAX_NESTING_DEPTH + ")");
+      }
+    } else if (currentToken == JsonToken.END_ARRAY || currentToken == JsonToken.END_OBJECT) {
+      depth--;
+    } else if (currentToken == JsonToken.VALUE_STRING || currentToken == JsonToken.FIELD_NAME) {
+      if (currentText != null && currentText.length() > MAX_STRING_LENGTH) {
+        throw new IOException(
+            "String value length exceeds the maximum allowed (" + MAX_STRING_LENGTH + ")");
+      }
+    } else if (currentToken == JsonToken.VALUE_NUMBER_INT
+        || currentToken == JsonToken.VALUE_NUMBER_FLOAT) {
+      if (currentText != null && currentText.length() > MAX_NUMBER_LENGTH) {
+        throw new IOException(
+            "Number value length exceeds the maximum allowed (" + MAX_NUMBER_LENGTH + ")");
+      }
     }
     return currentToken;
   }
